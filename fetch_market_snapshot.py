@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """
 Market Intelligence Snapshot Pipeline (Zero-API-Key, Pure Stdlib)
-Fetches exact, verifiable data from public endpoints:
-- Crypto Spot, Futures (Open Interest, Funding Rate) & D1/4H klines: Binance (fallback: Bybit)
+Works both locally (Chile / LATAM) AND on GitHub Actions US runners (handles HTTP 451/403 geo-blocks).
+
+Sources:
+- Crypto Spot + Klines (D1 & 4H):
+  1) Binance Public API (when not geo-blocked)
+  2) Kraken Public API (US-friendly fallback, full OHLC)
+  3) Coinbase Exchange Public API (US-friendly fallback, spot + 24h stats + candles)
+- Crypto Futures (Open Interest & Funding Rate):
+  1) Binance Futures Public API (when not geo-blocked)
+  2) Kraken Futures Public API (US-friendly fallback: PF_XBTUSD, PF_ETHUSD, PF_SOLUSD, PF_XRPUSD)
+  3) Deribit Public API (fallback for BTC/ETH perpetuals)
 - Crypto Fear & Greed Index: Alternative.me
-- TradFi Indices, Metals, Oil, DXY & Yields: Yahoo Finance public chart API
+- TradFi Indices, Metals, Oil, DXY & Yields: Yahoo Finance Chart API
 
 Strict anti-hallucination rule: if any endpoint fails, value is null and error is recorded.
 """
@@ -22,10 +31,47 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; MarketIntelligenceSnapshot/1.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; MarketIntelligenceSnapshot/1.1)"
 }
 
-CRYPTO_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]
+CRYPTO_SYMBOLS = [
+    {
+        "key": "BTCUSDT",
+        "binance": "BTCUSDT",
+        "coinbase": "BTC-USD",
+        "kraken_spot": "XXBTZUSD",
+        "kraken_ohlc": "XBTUSD",
+        "kraken_fut": "PF_XBTUSD",
+        "deribit": "BTC-PERPETUAL",
+    },
+    {
+        "key": "ETHUSDT",
+        "binance": "ETHUSDT",
+        "coinbase": "ETH-USD",
+        "kraken_spot": "XETHZUSD",
+        "kraken_ohlc": "ETHUSD",
+        "kraken_fut": "PF_ETHUSD",
+        "deribit": "ETH-PERPETUAL",
+    },
+    {
+        "key": "SOLUSDT",
+        "binance": "SOLUSDT",
+        "coinbase": "SOL-USD",
+        "kraken_spot": "SOLUSD",
+        "kraken_ohlc": "SOLUSD",
+        "kraken_fut": "PF_SOLUSD",
+        "deribit": None,
+    },
+    {
+        "key": "XRPUSDT",
+        "binance": "XRPUSDT",
+        "coinbase": "XRP-USD",
+        "kraken_spot": "XXRPZUSD",
+        "kraken_ohlc": "XRPUSD",
+        "kraken_fut": "PF_XRPUSD",
+        "deribit": None,
+    },
+]
 
 TRADFI_TICKERS = {
     "SP500": "^GSPC",
@@ -93,11 +139,7 @@ def atr_wilder(highs: List[float], lows: List[float], closes: List[float], perio
     return round(val, 6)
 
 
-def calc_technicals(klines: List[List[Any]]) -> Dict[str, Any]:
-    # Binance format: [open_time, open, high, low, close, volume, ...]
-    highs = [float(k[2]) for k in klines]
-    lows = [float(k[3]) for k in klines]
-    closes = [float(k[4]) for k in klines]
+def calc_technicals_ohlc(highs: List[float], lows: List[float], closes: List[float]) -> Dict[str, Any]:
     last_close = closes[-1]
     e10 = ema(closes, 10)
     e55 = ema(closes, 55)
@@ -129,18 +171,31 @@ def calc_technicals(klines: List[List[Any]]) -> Dict[str, Any]:
     }
 
 
-def fetch_binance_crypto(symbol: str) -> Dict[str, Any]:
+def fetch_kraken_futures_map() -> Dict[str, Any]:
+    try:
+        data = http_get_json("https://futures.kraken.com/derivatives/api/v3/tickers")
+        tickers = data.get("tickers", [])
+        return {t.get("symbol"): t for t in tickers if t.get("symbol")}
+    except Exception:
+        return {}
+
+
+def fetch_crypto_asset(cfg: Dict[str, Optional[str]], kraken_fut_map: Dict[str, Any]) -> Dict[str, Any]:
+    symbol = cfg["key"] or ""
     out: Dict[str, Any] = {
         "symbol": symbol,
-        "source": "Binance Public API",
+        "spot_source": None,
+        "futures_source": None,
         "spot": None,
         "futures": None,
         "technicals_d1": None,
         "technicals_4h": None,
         "errors": [],
     }
+
+    # --- 1) SPOT ---
     try:
-        t = http_get_json(f"https://api.binance.com/api/v3/ticker/24hr?symbol={symbol}")
+        t = http_get_json(f"https://api.binance.com/api/v3/ticker/24hr?symbol={cfg['binance']}")
         out["spot"] = {
             "price": float(t["lastPrice"]),
             "change_24h_pct": round(float(t["priceChangePercent"]), 2),
@@ -148,12 +203,51 @@ def fetch_binance_crypto(symbol: str) -> Dict[str, Any]:
             "low_24h": float(t["lowPrice"]),
             "quote_volume_24h_usd": round(float(t["quoteVolume"]), 0),
         }
+        out["spot_source"] = "Binance Public API"
     except Exception as exc:
-        out["errors"].append(f"spot: {exc}")
+        out["errors"].append(f"binance_spot: {exc}")
 
+    if out["spot"] is None and cfg["coinbase"]:
+        try:
+            st = http_get_json(f"https://api.exchange.coinbase.com/products/{cfg['coinbase']}/stats")
+            last_p = float(st["last"])
+            open_p = float(st["open"])
+            vol = float(st["volume"])
+            chg = round(((last_p - open_p) / open_p) * 100, 2) if open_p > 0 else None
+            out["spot"] = {
+                "price": last_p,
+                "change_24h_pct": chg,
+                "high_24h": float(st["high"]),
+                "low_24h": float(st["low"]),
+                "quote_volume_24h_usd": round(vol * last_p, 0),
+            }
+            out["spot_source"] = "Coinbase Exchange API"
+        except Exception as exc:
+            out["errors"].append(f"coinbase_spot: {exc}")
+
+    if out["spot"] is None and cfg["kraken_spot"]:
+        try:
+            kr = http_get_json(f"https://api.kraken.com/0/public/Ticker?pair={cfg['kraken_spot']}")
+            pair_data = next(iter(kr["result"].values()))
+            last_p = float(pair_data["c"][0])
+            open_p = float(pair_data["o"])
+            vol_24h = float(pair_data["v"][1])
+            chg = round(((last_p - open_p) / open_p) * 100, 2) if open_p > 0 else None
+            out["spot"] = {
+                "price": last_p,
+                "change_24h_pct": chg,
+                "high_24h": float(pair_data["h"][1]),
+                "low_24h": float(pair_data["l"][1]),
+                "quote_volume_24h_usd": round(vol_24h * last_p, 0),
+            }
+            out["spot_source"] = "Kraken Public API"
+        except Exception as exc:
+            out["errors"].append(f"kraken_spot: {exc}")
+
+    # --- 2) FUTURES (Open Interest & Funding Rate) ---
     try:
-        prem = http_get_json(f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}")
-        oi = http_get_json(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol}")
+        prem = http_get_json(f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={cfg['binance']}")
+        oi = http_get_json(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={cfg['binance']}")
         mark = float(prem["markPrice"])
         oi_contracts = float(oi["openInterest"])
         fr = float(prem["lastFundingRate"])
@@ -164,55 +258,81 @@ def fetch_binance_crypto(symbol: str) -> Dict[str, Any]:
             "open_interest_contracts": round(oi_contracts, 4),
             "open_interest_usd": round(oi_contracts * mark, 0),
         }
+        out["futures_source"] = "Binance Futures API"
     except Exception as exc:
-        out["errors"].append(f"futures: {exc}")
+        out["errors"].append(f"binance_futures: {exc}")
 
-    for interval, key in (("1d", "technicals_d1"), ("4h", "technicals_4h")):
+    if out["futures"] is None and cfg["kraken_fut"] in kraken_fut_map:
+        try:
+            kt = kraken_fut_map[cfg["kraken_fut"]]
+            mark = float(kt["markPrice"])
+            oi_contracts = float(kt["openInterest"])
+            # Kraken relative fundingRate is per 1h on perpetuals; also check fundingRatePrediction if present
+            fr_rel = float(kt.get("fundingRate", 0.0))
+            fr_8h_pct = fr_rel * 8.0 * 100.0
+            out["futures"] = {
+                "mark_price": round(mark, 4),
+                "funding_rate_pct": round(fr_8h_pct, 5),
+                "funding_annualized_pct": round(fr_rel * 24.0 * 365.0 * 100.0, 2),
+                "open_interest_contracts": round(oi_contracts, 4),
+                "open_interest_usd": round(oi_contracts * mark, 0),
+                "funding_basis": "8h normalized from Kraken 1h rate",
+            }
+            out["futures_source"] = "Kraken Futures API"
+        except Exception as exc:
+            out["errors"].append(f"kraken_futures: {exc}")
+
+    if out["futures"] is None and cfg["deribit"]:
+        try:
+            dr = http_get_json(
+                f"https://www.deribit.com/api/v2/public/ticker?instrument_name={cfg['deribit']}"
+            )["result"]
+            mark = float(dr["mark_price"])
+            oi_usd = float(dr["open_interest"])
+            fr_8h = float(dr.get("funding_8h", 0.0))
+            out["futures"] = {
+                "mark_price": round(mark, 4),
+                "funding_rate_pct": round(fr_8h * 100.0, 5),
+                "funding_annualized_pct": round(fr_8h * 3 * 365 * 100.0, 2),
+                "open_interest_contracts": None,
+                "open_interest_usd": round(oi_usd, 0),
+            }
+            out["futures_source"] = "Deribit Public API"
+        except Exception as exc:
+            out["errors"].append(f"deribit_futures: {exc}")
+
+    # --- 3) TECHNICALS (D1 & 4H) ---
+    for interval_b, interval_k, key in (("1d", 1440, "technicals_d1"), ("4h", 240, "technicals_4h")):
         try:
             kl = http_get_json(
-                f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit=120"
+                f"https://api.binance.com/api/v3/klines?symbol={cfg['binance']}&interval={interval_b}&limit=120"
             )
-            out[key] = calc_technicals(kl)
+            highs = [float(k[2]) for k in kl]
+            lows = [float(k[3]) for k in kl]
+            closes = [float(k[4]) for k in kl]
+            tech = calc_technicals_ohlc(highs, lows, closes)
+            tech["source"] = "Binance Klines"
+            out[key] = tech
         except Exception as exc:
-            out["errors"].append(f"{key}: {exc}")
+            out["errors"].append(f"binance_{key}: {exc}")
 
-    return out
+        if out[key] is None and cfg["kraken_ohlc"]:
+            try:
+                kr_kl = http_get_json(
+                    f"https://api.kraken.com/0/public/OHLC?pair={cfg['kraken_ohlc']}&interval={interval_k}"
+                )
+                rows = next(v for k, v in kr_kl["result"].items() if k != "last")
+                rows = rows[-120:]
+                # Kraken format: [time, open, high, low, close, vwap, volume, count]
+                highs = [float(r[2]) for r in rows]
+                lows = [float(r[3]) for r in rows]
+                closes = [float(r[4]) for r in rows]
+                tech = calc_technicals_ohlc(highs, lows, closes)
+                tech["source"] = "Kraken OHLC"
+                out[key] = tech
+            except Exception as exc:
+                out["errors"].append(f"kraken_{key}: {exc}")
 
-
-def fetch_bybit_fallback(symbol: str) -> Dict[str, Any]:
-    out: Dict[str, Any] = {
-        "symbol": symbol,
-        "source": "Bybit Public API (fallback)",
-        "spot": None,
-        "futures": None,
-        "technicals_d1": None,
-        "technicals_4h": None,
-        "errors": [],
-    }
-    try:
-        d = http_get_json(
-            f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}"
-        )
-        item = d["result"]["list"][0]
-        last_p = float(item["lastPrice"])
-        oi_val = float(item["openInterestValue"])
-        fr = float(item["fundingRate"])
-        out["futures"] = {
-            "mark_price": float(item["markPrice"]),
-            "funding_rate_pct": round(fr * 100, 5),
-            "funding_annualized_pct": round(fr * 3 * 365 * 100, 2),
-            "open_interest_contracts": float(item["openInterest"]),
-            "open_interest_usd": round(oi_val, 0),
-        }
-        out["spot"] = {
-            "price": last_p,
-            "change_24h_pct": round(float(item["price24hPcnt"]) * 100, 2),
-            "high_24h": float(item["highPrice24h"]),
-            "low_24h": float(item["lowPrice24h"]),
-            "quote_volume_24h_usd": round(float(item["turnover24h"]), 0),
-        }
-    except Exception as exc:
-        out["errors"].append(f"bybit_ticker: {exc}")
     return out
 
 
@@ -268,20 +388,15 @@ def fetch_yahoo_ticker(name: str, ticker: str) -> Dict[str, Any]:
 
 def build_snapshot() -> Dict[str, Any]:
     now_utc = datetime.now(timezone.utc)
+    kraken_fut_map = fetch_kraken_futures_map()
     crypto: Dict[str, Any] = {}
-    for sym in CRYPTO_SYMBOLS:
-        res = fetch_binance_crypto(sym)
-        if res["spot"] is None and res["futures"] is None:
-            fb = fetch_bybit_fallback(sym)
-            fb["errors"].extend(res["errors"])
-            crypto[sym] = fb
-        else:
-            crypto[sym] = res
+    for cfg in CRYPTO_SYMBOLS:
+        crypto[cfg["key"]] = fetch_crypto_asset(cfg, kraken_fut_map)
 
     tradfi = {name: fetch_yahoo_ticker(name, tk) for name, tk in TRADFI_TICKERS.items()}
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "generated_at_utc": now_utc.isoformat(),
         "date_utc": now_utc.strftime("%Y-%m-%d"),
         "fear_and_greed": fetch_fear_and_greed(),
