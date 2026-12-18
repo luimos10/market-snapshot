@@ -1,0 +1,33 @@
+name: Daily Market Data Snapshot
+
+on:
+  schedule:
+    # 12:00 UTC diario (~07:00 EST / 09:00 CL, antes de los reportes matutinos)
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch exact market snapshot
+        run: python fetch_market_snapshot.py
+
+      - name: Commit snapshot JSON
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/market_snapshot_latest.json data/history/
+          git diff --cached --quiet || git commit -m "chore: daily market snapshot $(date -u +%Y-%m-%d)"
+          git push
