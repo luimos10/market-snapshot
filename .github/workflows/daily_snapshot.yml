@@ -2,8 +2,8 @@ name: Daily Market Data Snapshot
 
 on:
   schedule:
-    # 12:00 UTC diario (~07:00 EST / 09:00 CL, antes de los reportes matutinos)
-    - cron: "0 12 * * *"
+    # 11:17 UTC diario (~08:17 AM Chile UTC-3 / 06:17 AM NY), minuto impar para evitar retrasos de GitHub Actions
+    - cron: "17 11 * * *"
   workflow_dispatch:
 
 permissions:

@@ -267,8 +267,13 @@ def fetch_crypto_asset(cfg: Dict[str, Optional[str]], kraken_fut_map: Dict[str, 
             kt = kraken_fut_map[cfg["kraken_fut"]]
             mark = float(kt["markPrice"])
             oi_contracts = float(kt["openInterest"])
-            # Kraken relative fundingRate is per 1h on perpetuals; also check fundingRatePrediction if present
-            fr_rel = float(kt.get("fundingRate", 0.0))
+            # Kraken Futures: use relativeFundingRate (1h decimal rate); fallback to fundingRate/markPrice
+            if kt.get("relativeFundingRate") is not None:
+                fr_rel = float(kt["relativeFundingRate"])
+            elif mark > 0 and kt.get("fundingRate") is not None:
+                fr_rel = float(kt["fundingRate"]) / mark
+            else:
+                fr_rel = 0.0
             fr_8h_pct = fr_rel * 8.0 * 100.0
             out["futures"] = {
                 "mark_price": round(mark, 4),
